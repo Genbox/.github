@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest a feature for this project
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: Sponsorship is required before you can submit feature requests. See https://github.com/sponsors/Genbox
+  - type: checkboxes
+    id: sponsor
+    attributes:
+      label: Sponsorship
+      options:
+        - label: I hereby verify that I am a sponsor.
+          required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the feature
+      description: Provide a short description of the feature and why you would like it. If the feature changes an existing API or adds a new one, provide an example.
+    validations:
+      required: true

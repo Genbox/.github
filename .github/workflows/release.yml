@@ -1,0 +1,110 @@
+name: Release shared workflows
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml
+
+  # Publishes the immutable version. It never touches the floating alias, so any commit on main can be released.
+  release:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      major: ${{ steps.release.outputs.major }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Publish the release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$GITHUB_REF_NAME
+          if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$version is not a stable version such as 1.2.3 without leading zeros."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$version does not point to a commit on main."
+            exit 1
+          fi
+          # Listing includes drafts. A failed request stops the job before creation.
+          state=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' |
+            jq -r --arg version "$version" '.[] | select(.tag_name == $version) |
+              if .draft then "draft" elif .prerelease then "prerelease" else "stable" end')
+          case "$state" in
+            '') gh release create "$version" --verify-tag --generate-notes ;;
+            stable) echo "$version is already published." ;;
+            *)
+              echo "::error::$version is a $state. Publish it as a stable release before rerunning."
+              exit 1
+              ;;
+          esac
+          echo "major=${version%%.*}" >> "$GITHUB_OUTPUT"
+
+  # Moves vN to the newest published release of the series. Each series has its own concurrency group, because
+  # GitHub cancels a pending job when a newer one joins the group. The newer job of the same series reconciles from
+  # the current state, so the cancelled job's release still reaches the alias, and so does a rerun.
+  alias:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: release-alias-${{ needs.release.outputs.major }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Advance the major tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MAJOR: ${{ needs.release.outputs.major }}
+        run: |
+          alias=v$MAJOR
+          latest=$(gh release list --limit 1000 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' |
+            { grep -E "^$MAJOR\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$" || true; } | sort -V | tail -n 1)
+          if [[ -z $latest ]]; then
+            echo "::error::No published release in the $MAJOR series."
+            exit 1
+          fi
+
+          target=$(git rev-parse --verify "refs/tags/$latest^{commit}")
+          if ! git merge-base --is-ancestor "$target" origin/main; then
+            echo "::error::$latest does not point to a commit on main."
+            exit 1
+          fi
+
+          old_ref=$(git rev-parse -q --verify "refs/tags/$alias" || true)
+          if [[ -n $old_ref ]]; then
+            old=$(git rev-parse --verify "$old_ref^{commit}")
+            if [[ $old == "$target" ]]; then
+              echo "$alias already points to $latest."
+              exit 0
+            fi
+            if ! git merge-base --is-ancestor "$old" "$target"; then
+              echo "::error::$alias points to $old, which is not an ancestor of $latest. Move it by hand if that is intended."
+              exit 1
+            fi
+          fi
+
+          git push --force-with-lease="refs/tags/$alias:$old_ref" origin "$target:refs/tags/$alias"
+          echo "$alias now points to $latest."

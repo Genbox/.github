@@ -1,0 +1,208 @@
+name: Reusable .NET validation
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Runner label for this job.
+        type: string
+        default: ubuntu-latest
+      dotnet-versions:
+        description: Additional .NET SDKs and their runtimes to install alongside global.json, one SDK version per line.
+        type: string
+        default: ''
+      cache-dependency-path:
+        description: Lock file glob for package caching. Leave empty to disable caching.
+        type: string
+        default: ''
+      configuration:
+        description: Build configuration, Debug or Release. Leave empty for Release.
+        type: string
+        default: ''
+      artifact-suffix:
+        description: Name suffix for test, coverage, and build log artifacts. Use unique values for parallel jobs.
+        type: string
+        default: default
+      pack:
+        description: Build, test, pack, and upload the packages as the "nuget-packages" artifact.
+        type: boolean
+        default: false
+      release:
+        description: Pack against the current tag and require release metadata.
+        type: boolean
+        default: false
+      coverage:
+        description: Render and upload coverage.
+        type: boolean
+        default: false
+      docs:
+        description: Build the docs action named "api" and upload its site for download.
+        type: boolean
+        default: false
+      pages:
+        description: When docs are enabled, also prepare the site for deployment to GitHub Pages.
+        type: boolean
+        default: false
+      lfs:
+        description: Download Git LFS files during checkout. Enable it when the repository stores files in LFS.
+        type: boolean
+        default: false
+      timeout-minutes:
+        description: Time limit of the job. Raise it for a repository with many projects.
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate (${{ inputs.artifact-suffix }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      ARTIFACT_SUFFIX: ${{ inputs.artifact-suffix }}${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source and version tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          lfs: ${{ inputs.lfs }}
+          persist-credentials: false
+
+      - name: Check that a release runs on a tag
+        if: inputs.release && github.ref_type != 'tag'
+        run: throw 'Release validation requires a tag.'
+
+      - name: Use the version tag without searching Git history
+        if: github.ref_type == 'tag'
+        run: |
+          if (!$env:MinVerVersionOverride -and $env:GITHUB_REF_NAME -match '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
+              "MinVerVersionOverride=$env:GITHUB_REF_NAME" >> $env:GITHUB_ENV
+          }
+
+      # The steps of actions/setup-dotnet in this repository, inlined because a workflow cannot pin its own commit.
+      # Keep them in step with .github/actions/setup-dotnet/action.yml.
+      - name: Read the repository visibility
+        id: setup
+        env:
+          EVENT_VISIBILITY: ${{ github.event.repository.visibility }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          # Scheduled runs carry no repository in their event, so the API answers then. Anything unknown counts as not
+          # private, which only turns the private-only features off.
+          $visibility = $env:EVENT_VISIBILITY
+          if (!$visibility) {
+              try {
+                  $repository = Invoke-RestMethod -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY" -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
+                  $visibility = $repository.visibility
+              }
+              catch {
+                  Write-Output "::warning::Reading the repository visibility failed, so build logs stay off: $($_.Exception.Message)"
+              }
+          }
+          "private=$(($visibility -eq 'private').ToString().ToLowerInvariant())" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+
+      - name: Configure the CLI and a runner-local package cache
+        run: |
+          @(
+              'DOTNET_NOLOGO=true'
+              'DOTNET_CLI_TELEMETRY_OPTOUT=true'
+              'TESTINGPLATFORM_TELEMETRY_OPTOUT=1'
+              'DOTNET_GENERATE_ASPNET_CERTIFICATE=false'
+              "NUGET_PACKAGES=$env:RUNNER_TEMP/nuget-packages"
+          ) | Add-Content -LiteralPath $env:GITHUB_ENV
+
+      - name: Set up the pinned .NET SDK and any additional versions
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          dotnet-version: ${{ inputs.dotnet-versions }}
+          cache: ${{ inputs.cache-dependency-path != '' }}
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+
+
+      - name: Validate with Builder
+        id: builder
+        env:
+          BUILD_CONFIGURATION: ${{ inputs.configuration }}
+          PACK: ${{ inputs.pack || inputs.release }}
+          IS_RELEASE: ${{ inputs.release }}
+          EXPECTED_VERSION: ${{ inputs.release && github.ref_name || '' }}
+        run: |
+          $arguments = @('test')
+          if ($env:PACK -eq 'true') {
+              $arguments = 'pack', "--validate-release=$env:IS_RELEASE", "--expected-version=$env:EXPECTED_VERSION"
+          }
+          dotnet Build.cs -- @arguments "--configuration=$env:BUILD_CONFIGURATION" --output artifacts/ci --continuous-integration | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ env.ARTIFACT_SUFFIX }}
+          retention-days: 14
+          path: artifacts/ci/TestResults/**/*.trx
+          if-no-files-found: ignore
+
+      - name: Generate coverage report
+        if: ${{ !cancelled() && inputs.coverage && (steps.builder.outcome == 'success' || steps.builder.outcome == 'failure') }}
+        id: coverage
+        env:
+          BUILD_CONFIGURATION: ${{ inputs.configuration }}
+        run: |
+          dotnet Build.cs -- coverage "--configuration=$env:BUILD_CONFIGURATION" --output artifacts/ci --continuous-integration | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          $found = Test-Path -LiteralPath 'artifacts/ci/coverage/index.html' -PathType Leaf
+          "found=$($found.ToString().ToLowerInvariant())" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+
+      - name: Upload HTML coverage
+        if: ${{ !cancelled() && steps.coverage.outputs.found == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ env.ARTIFACT_SUFFIX }}
+          path: artifacts/ci/coverage/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Build documentation with Builder
+        if: inputs.docs
+        run: dotnet Build.cs -- docs --name api --output artifacts/ci --continuous-integration | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload documentation for download
+        if: inputs.docs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: documentation-${{ env.ARTIFACT_SUFFIX }}
+          path: artifacts/ci/documentation/api/site/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload documentation as the GitHub Pages artifact
+        if: inputs.docs && inputs.pages
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: artifacts/ci/documentation/api/site/
+
+      # The package set and the Pages artifact keep fixed names, so they upload last, once every other step has
+      # succeeded. A rerun of a job that failed earlier then uploads them for the first time.
+      - name: Upload validated package set
+        if: inputs.pack || inputs.release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-packages
+          compression-level: 0
+          retention-days: ${{ inputs.release && 90 || 7 }}
+          path: artifacts/ci/packages/
+          if-no-files-found: error
+
+      - name: Upload build diagnostics
+        if: ${{ failure() && steps.setup.outputs.private == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-logs-${{ env.ARTIFACT_SUFFIX }}
+          retention-days: 14
+          path: artifacts/ci/**/*.binlog
+          if-no-files-found: ignore

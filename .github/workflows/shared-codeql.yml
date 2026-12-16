@@ -1,0 +1,109 @@
+name: Reusable CodeQL analysis
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Runner label for this job.
+        type: string
+        default: ubuntu-latest
+      dotnet-versions:
+        description: Additional .NET SDKs and their runtimes to install alongside global.json, one SDK version per line.
+        type: string
+        default: ''
+      cache-dependency-path:
+        description: Lock file glob for package caching. Leave empty to disable caching.
+        type: string
+        default: ''
+      lfs:
+        description: Download Git LFS files during checkout. Enable it when the repository stores files in LFS.
+        type: boolean
+        default: false
+      timeout-minutes:
+        description: Time limit of the job. Raise it for a repository with many projects.
+        type: number
+        default: 30
+
+jobs:
+  analyze:
+    name: Analyze C#
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source and version tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          lfs: ${{ inputs.lfs }}
+          persist-credentials: false
+
+      # The steps of actions/setup-dotnet in this repository, inlined because a workflow cannot pin its own commit.
+      # Keep them in step with .github/actions/setup-dotnet/action.yml.
+      - name: Read the repository visibility
+        id: setup
+        env:
+          EVENT_VISIBILITY: ${{ github.event.repository.visibility }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          # Scheduled runs carry no repository in their event, so the API answers then. Anything unknown counts as not
+          # private, which only turns the private-only features off.
+          $visibility = $env:EVENT_VISIBILITY
+          if (!$visibility) {
+              try {
+                  $repository = Invoke-RestMethod -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY" -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
+                  $visibility = $repository.visibility
+              }
+              catch {
+                  Write-Output "::warning::Reading the repository visibility failed, so build logs stay off: $($_.Exception.Message)"
+              }
+          }
+          "private=$(($visibility -eq 'private').ToString().ToLowerInvariant())" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+
+      - name: Configure the CLI and a runner-local package cache
+        run: |
+          @(
+              'DOTNET_NOLOGO=true'
+              'DOTNET_CLI_TELEMETRY_OPTOUT=true'
+              'TESTINGPLATFORM_TELEMETRY_OPTOUT=1'
+              'DOTNET_GENERATE_ASPNET_CERTIFICATE=false'
+              "NUGET_PACKAGES=$env:RUNNER_TEMP/nuget-packages"
+          ) | Add-Content -LiteralPath $env:GITHUB_ENV
+
+      - name: Set up the pinned .NET SDK and any additional versions
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          dotnet-version: ${{ inputs.dotnet-versions }}
+          cache: ${{ inputs.cache-dependency-path != '' }}
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: csharp
+          build-mode: manual
+
+      - name: Build for CodeQL extraction
+        run: dotnet Build.cs -- codeql-build --output artifacts/ci --continuous-integration | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      - name: Analyze and upload results
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:csharp
+
+      - name: Upload build diagnostics
+        if: ${{ failure() && steps.setup.outputs.private == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-logs-codeql${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          retention-days: 14
+          path: artifacts/ci/**/*.binlog
+          if-no-files-found: ignore

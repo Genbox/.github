@@ -1,0 +1,27 @@
+name: Check shared workflows
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint workflows
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+
+      # actionlint checks a composite action only when a workflow uses it by a local path, which the shared workflows
+      # do not, and it checks no PowerShell. yq ships on the GitHub-hosted Ubuntu image.
+      - name: Check the composite actions and PowerShell steps
+        shell: pwsh
+        run: ./.github/scripts/check-actions.ps1

@@ -1,0 +1,40 @@
+name: Publish NuGet packages
+description: Sign in to NuGet.org with trusted publishing, and push the packages and symbols of artifacts/ci/packages.
+inputs:
+  user:
+    description: NuGet.org username that owns the caller's trusted publishing policy.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Sign in to NuGet.org
+      id: login
+      uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+      with:
+        user: ${{ inputs.user }}
+
+    - name: Push packages and symbols
+      shell: pwsh
+      env:
+        NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+      run: |
+        # Packages go first, so a symbol package never arrives without its package. A package push skips its symbols,
+        # since NuGet pushes them only when it pushed the package, and a rerun after a partial push would lose them.
+        # A symbol package push must not pass --no-symbols: NuGet then resolves no symbol source and pushes nothing.
+        function Push-Package($File, [string[]] $Options) {
+            dotnet nuget push $File.FullName --api-key $env:NUGET_API_KEY --source https://api.nuget.org/v3/index.json --skip-duplicate @Options
+            if ($LASTEXITCODE -ne 0) {
+                throw "Pushing $($File.Name) failed."
+            }
+        }
+
+        $packages = @(Get-ChildItem -LiteralPath artifacts/ci/packages -Filter *.nupkg)
+        if (!$packages) {
+            throw 'artifacts/ci/packages holds no packages.'
+        }
+        foreach ($file in $packages) {
+            Push-Package $file '--no-symbols'
+        }
+        foreach ($file in Get-ChildItem -LiteralPath artifacts/ci/packages -Filter *.snupkg) {
+            Push-Package $file @()
+        }

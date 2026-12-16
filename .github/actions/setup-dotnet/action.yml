@@ -1,0 +1,57 @@
+name: Set up .NET
+description: Install the pinned SDK, configure the job's package cache, and report whether the repository is private.
+inputs:
+  dotnet-versions:
+    description: Additional .NET SDKs and their runtimes to install alongside global.json, one SDK version per line.
+    required: false
+    default: ''
+  cache-dependency-path:
+    description: Lock file glob for package caching. Leave empty to disable caching.
+    required: false
+    default: ''
+outputs:
+  private:
+    description: true when the repository is private. Private-only features such as build logs read it.
+    value: ${{ steps.visibility.outputs.private }}
+runs:
+  using: composite
+  steps:
+    - name: Read the repository visibility
+      id: visibility
+      shell: pwsh
+      env:
+        EVENT_VISIBILITY: ${{ github.event.repository.visibility }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        # Scheduled runs carry no repository in their event, so the API answers then. Anything unknown counts as not
+        # private, which only turns the private-only features off.
+        $visibility = $env:EVENT_VISIBILITY
+        if (!$visibility) {
+            try {
+                $repository = Invoke-RestMethod -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY" -Headers @{ Authorization = "Bearer $env:GITHUB_TOKEN" }
+                $visibility = $repository.visibility
+            }
+            catch {
+                Write-Output "::warning::Reading the repository visibility failed, so build logs stay off: $($_.Exception.Message)"
+            }
+        }
+        "private=$(($visibility -eq 'private').ToString().ToLowerInvariant())" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
+
+    - name: Configure the CLI and a runner-local package cache
+      shell: pwsh
+      run: |
+        @(
+            'DOTNET_NOLOGO=true'
+            'DOTNET_CLI_TELEMETRY_OPTOUT=true'
+            'TESTINGPLATFORM_TELEMETRY_OPTOUT=1'
+            'DOTNET_GENERATE_ASPNET_CERTIFICATE=false'
+            "NUGET_PACKAGES=$env:RUNNER_TEMP/nuget-packages"
+        ) | Add-Content -LiteralPath $env:GITHUB_ENV
+
+    - name: Set up the pinned .NET SDK and any additional versions
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        global-json-file: global.json
+        dotnet-version: ${{ inputs.dotnet-versions }}
+        cache: ${{ inputs.cache-dependency-path != '' }}
+        cache-dependency-path: ${{ inputs.cache-dependency-path }}

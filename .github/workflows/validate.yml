@@ -1,0 +1,73 @@
+name: Check shared workflows
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint workflows
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+
+      # Callers require SHA pinning, which also covers the actions that the shared workflow and actions use.
+      - name: Require pinned actions
+        run: |
+          ! grep -rnE --include='*.yml' '^ *(- )?uses: ' .github/actions .github/workflows |
+            grep -vE 'uses: \./|@([0-9a-f]{40}|sha256:[0-9a-f]{64})( |$)'
+
+      # The rehearsal needs PSResourceGet 1.1, which PowerShell 7.5 and later ship. The ubuntu-latest image has
+      # PowerShell 7.6. The rehearsal publishes only to a temporary folder.
+      - name: Rehearse the PowerShell Gallery publish
+        shell: pwsh
+        run: ./.github/scripts/test-publish-psgallery.ps1
+
+  release:
+    needs: check
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$GITHUB_REF_NAME
+          if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$version is not a stable version such as 1.2.3 without leading zeros."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$version does not point to a commit on main."
+            exit 1
+          fi
+          # Listing includes drafts. A failed request stops the job before creation.
+          state=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' |
+            jq -r --arg version "$version" '.[] | select(.tag_name == $version) |
+              if .draft then "draft" elif .prerelease then "prerelease" else "stable" end')
+          case "$state" in
+            '') gh release create "$version" --verify-tag --generate-notes ;;
+            stable) echo "$version is already published." ;;
+            *)
+              echo "::error::$version is a $state. Publish it as a stable release before rerunning."
+              exit 1
+              ;;
+          esac

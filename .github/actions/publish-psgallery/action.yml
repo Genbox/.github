@@ -1,0 +1,25 @@
+name: Publish a PowerShell module
+description: Download the powershell-modules artifact and push its stable module package to the PowerShell Gallery, unless that version is already there.
+inputs:
+  api-key:
+    description: PowerShell Gallery API key, scoped to the module. Pass it from an environment secret.
+    required: true
+  module:
+    description: Expected package id of the module, such as Genbox.FastData.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Download validated PowerShell modules
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: powershell-modules
+        path: artifacts/ci/powershell/packages
+
+    # The repository is fixed, so the key goes nowhere but the PowerShell Gallery.
+    - name: Push the module package
+      shell: pwsh
+      env:
+        PSGALLERY_API_KEY: ${{ inputs.api-key }}
+        MODULE_ID: ${{ inputs.module }}
+      run: '& "$env:GITHUB_ACTION_PATH/publish.ps1" -Repository PSGallery'

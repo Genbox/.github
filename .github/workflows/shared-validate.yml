@@ -1,0 +1,113 @@
+name: Reusable .NET validation
+
+on:
+  workflow_call:
+    inputs:
+      runners:
+        description: JSON array of runner labels. The first one packs and collects coverage.
+        type: string
+        default: '["ubuntu-latest"]'
+      pack:
+        description: Run Builder pack and upload the packages. Disable it for repositories that declare no packages.
+        type: boolean
+        default: true
+      coverage:
+        description: Collect and render coverage on the first runner in Release.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  validate:
+    concurrency:
+      group: shared-validate-${{ github.ref }}-${{ matrix.runner }}-${{ matrix.configuration }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
+    name: Validate (${{ matrix.runner }}, ${{ matrix.configuration }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.runners) }}
+        configuration: [Debug, Release]
+        include:
+          - runner: ${{ fromJSON(inputs.runners)[0] }}
+            configuration: Release
+            primary: true
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      PACK: ${{ matrix.primary && inputs.pack }}
+      COVERAGE: ${{ matrix.primary && inputs.coverage }}
+      ARTIFACT_SUFFIX: ${{ matrix.configuration }}-${{ matrix.runner }}-attempt-${{ github.run_attempt }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source and version tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          lfs: true
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: Src/**/packages.lock.json
+
+      - name: Validate with Builder
+        run: >-
+          dotnet Build.cs -- ${{ env.PACK == 'true' && 'pack' || 'test' }}
+          --configuration ${{ matrix.configuration }} --output artifacts/ci --continuous-integration
+          ${{ env.PACK == 'true' && github.ref_type == 'tag' && '--validate-release "--expected-version=$env:GITHUB_REF_NAME"' || '' }}
+          ${{ env.COVERAGE == 'true' && '--coverage' || '' }}
+          | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ env.ARTIFACT_SUFFIX }}
+          retention-days: 14
+          path: artifacts/ci/TestResults/**/*.trx
+          if-no-files-found: ignore
+
+      - name: Upload HTML coverage
+        if: ${{ !cancelled() && env.COVERAGE == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ env.ARTIFACT_SUFFIX }}
+          path: artifacts/ci/coverage/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # Package artifacts have fixed names. Upload them last and replace them on reruns. Builder fails when a declared
+      # package is missing, so an empty folder means that the repository declares none of that kind.
+      - name: Upload validated PowerShell modules
+        if: matrix.primary && inputs.pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: powershell-modules
+          overwrite: ${{ github.run_attempt > 1 }}
+          compression-level: 0
+          retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}
+          path: artifacts/ci/powershell/packages/
+          if-no-files-found: ignore
+
+      - name: Upload validated NuGet packages
+        if: matrix.primary && inputs.pack
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-packages
+          overwrite: ${{ github.run_attempt > 1 }}
+          compression-level: 0
+          retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}
+          path: artifacts/ci/packages/
+          if-no-files-found: ignore

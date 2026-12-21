@@ -1,7 +1,8 @@
 # Contributing to Genbox projects
 
-Use the repository's issue templates to report a bug or suggest a feature. For bug reports, include the version,
-environment, and steps needed to reproduce the issue.
+Use the repository's issue templates to report a bug or suggest a feature. Feature requests are open to
+[sponsors](https://github.com/sponsors/Genbox). For bug reports, include the version, environment, and steps needed to
+reproduce the issue.
 
 For pull requests, describe the change and how you verified it. Follow the project's local contribution guide when one
 is available.

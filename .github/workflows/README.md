@@ -121,3 +121,6 @@ git push origin 0.2.0
 
 [validate.yml](validate.yml) lints the workflows, requires pinned actions, rehearses the Gallery publish, and then creates
 the GitHub release for the tag.
+
+Callers keep their pinned commit until they update it. For the SDK and its starter templates, run
+`Scripts/Update-Versions.ps1` in [Genbox.Sdk](https://github.com/Genbox/Sdk), which moves the pins to the new release.

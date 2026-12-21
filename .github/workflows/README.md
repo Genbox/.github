@@ -19,7 +19,10 @@ version as a comment. The examples below write `<release-sha>` for it.
 
 ```yaml
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
 jobs:

@@ -49,7 +49,7 @@ function Invoke-Publish([string] $Workspace, [string] $Module, [string] $Tag, [s
     }
 }
 
-# Runs the action script with a Gallery that misses the version in its search index and fails the push with $Message.
+# Runs the action script with a Gallery that misses the version in its search index and fails the push with $Failure.
 function Invoke-FailedPush([string] $Workspace, $Failure) {
     function Find-PSResource {
     }
